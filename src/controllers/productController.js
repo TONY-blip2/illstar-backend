@@ -14,9 +14,10 @@ function safeParse(val, fallback) {
 function parseProduct(p) {
   return {
     ...p,
-    sizes:        safeParse(p.sizes, []),
-    colors:       safeParse(p.colors, []),
-    extra_images: safeParse(p.extra_images, []),
+    sizes:          safeParse(p.sizes, []),
+    sold_out_sizes: safeParse(p.sold_out_sizes, []),
+    colors:         safeParse(p.colors, []),
+    extra_images:   safeParse(p.extra_images, []),
     price_zmw:    parseFloat(p.price_zmw) || 0,
     price_usd:    parseFloat(p.price_usd) || null,
     price_gbp:    parseFloat(p.price_gbp) || null,
@@ -90,15 +91,16 @@ async function createProduct(req, res, next) {
 
 async function createProductJson(req, res, next) {
   try {
-    const { name, description, details, price_zmw, price_usd, price_gbp, price_eur, image_url, back_image_url, extra_images, sizes, colors, stock, is_sold_out, is_disabled } = req.body;
+    const { name, description, details, price_zmw, price_usd, price_gbp, price_eur, image_url, back_image_url, extra_images, sizes, sold_out_sizes, colors, stock, is_sold_out, is_disabled } = req.body;
     const id = uuidv4();
     const finalSlug = await uniqueSlug(slugify(name));
     const sizesJSON = JSON.stringify(Array.isArray(sizes) ? sizes : safeParse(sizes, []));
+    const soldOutJSON = JSON.stringify(Array.isArray(sold_out_sizes) ? sold_out_sizes : safeParse(sold_out_sizes, []));
     const colorsJSON = JSON.stringify(Array.isArray(colors) ? colors : safeParse(colors, []));
     const extrasJSON = JSON.stringify(Array.isArray(extra_images) ? extra_images : safeParse(extra_images, []));
     await query(
-      `INSERT INTO products (id, slug, name, description, details, price_zmw, price_usd, price_gbp, price_eur, image_url, back_image_url, extra_images, sizes, colors, stock, is_sold_out, is_disabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, finalSlug, name, description || null, details || null, price_zmw || 0, price_usd || null, price_gbp || null, price_eur || null, image_url || null, back_image_url || null, extrasJSON, sizesJSON, colorsJSON, stock != null ? parseInt(stock) : 0, is_sold_out ? 1 : 0, is_disabled ? 1 : 0]
+      `INSERT INTO products (id, slug, name, description, details, price_zmw, price_usd, price_gbp, price_eur, image_url, back_image_url, extra_images, sizes, sold_out_sizes, colors, stock, is_sold_out, is_disabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, finalSlug, name, description || null, details || null, price_zmw || 0, price_usd || null, price_gbp || null, price_eur || null, image_url || null, back_image_url || null, extrasJSON, sizesJSON, soldOutJSON, colorsJSON, stock != null ? parseInt(stock) : 0, is_sold_out ? 1 : 0, is_disabled ? 1 : 0]
     );
     const [created] = await query('SELECT * FROM products WHERE id = ?', [id]);
     logger.info(`Product created (json): ${name}`);
@@ -111,7 +113,7 @@ async function updateProduct(req, res, next) {
     const rows = await query('SELECT * FROM products WHERE id = ?', [req.params.id]);
     if (rows.length === 0) return res.status(404).json({ success: false, message: 'Product not found.' });
     const existing = rows[0];
-    const { name, description, details, price_zmw, price_usd, price_gbp, price_eur, image_url, back_image_url, extra_images, sizes, colors, stock, sort_order, is_sold_out, is_disabled } = req.body;
+    const { name, description, details, price_zmw, price_usd, price_gbp, price_eur, image_url, back_image_url, extra_images, sizes, sold_out_sizes, colors, stock, sort_order, is_sold_out, is_disabled } = req.body;
     let imageUrl = existing.image_url;
     let backImageUrl = existing.back_image_url;
     let extrasJSON = existing.extra_images;
@@ -127,12 +129,18 @@ async function updateProduct(req, res, next) {
       extrasJSON = Array.isArray(extra_images) ? JSON.stringify(extra_images) : extra_images;
     }
     const sizesJSON = sizes ? JSON.stringify(Array.isArray(sizes) ? sizes : safeParse(sizes, [])) : existing.sizes;
+    // Sold-out sizes: use what was sent, otherwise keep what's already stored.
+    const soldOutJSON = JSON.stringify(
+      sold_out_sizes !== undefined
+        ? (Array.isArray(sold_out_sizes) ? sold_out_sizes : safeParse(sold_out_sizes, []))
+        : safeParse(existing.sold_out_sizes, [])
+    );
     const colorsJSON = colors ? JSON.stringify(Array.isArray(colors) ? colors : safeParse(colors, [])) : existing.colors;
     let finalSlug = existing.slug;
     if (name && name.trim() !== existing.name) finalSlug = await uniqueSlug(slugify(name));
     await query(
-      `UPDATE products SET slug = ?, name = ?, description = ?, details = ?, price_zmw = ?, price_usd = ?, price_gbp = ?, price_eur = ?, image_url = ?, back_image_url = ?, extra_images = ?, sizes = ?, colors = ?, stock = ?, sort_order = ?, is_sold_out = ?, is_disabled = ? WHERE id = ?`,
-      [finalSlug, name || existing.name, description ?? existing.description, details ?? existing.details, price_zmw != null ? parseFloat(price_zmw) : existing.price_zmw, price_usd != null ? parseFloat(price_usd) : existing.price_usd, price_gbp != null ? parseFloat(price_gbp) : existing.price_gbp, price_eur != null ? parseFloat(price_eur) : existing.price_eur, imageUrl, backImageUrl, extrasJSON, sizesJSON, colorsJSON, stock != null ? parseInt(stock) : existing.stock, sort_order != null ? parseInt(sort_order) : existing.sort_order, is_sold_out != null ? (is_sold_out ? 1 : 0) : existing.is_sold_out, is_disabled != null ? (is_disabled ? 1 : 0) : existing.is_disabled, req.params.id]
+      `UPDATE products SET slug = ?, name = ?, description = ?, details = ?, price_zmw = ?, price_usd = ?, price_gbp = ?, price_eur = ?, image_url = ?, back_image_url = ?, extra_images = ?, sizes = ?, sold_out_sizes = ?, colors = ?, stock = ?, sort_order = ?, is_sold_out = ?, is_disabled = ? WHERE id = ?`,
+      [finalSlug, name || existing.name, description ?? existing.description, details ?? existing.details, price_zmw != null ? parseFloat(price_zmw) : existing.price_zmw, price_usd != null ? parseFloat(price_usd) : existing.price_usd, price_gbp != null ? parseFloat(price_gbp) : existing.price_gbp, price_eur != null ? parseFloat(price_eur) : existing.price_eur, imageUrl, backImageUrl, extrasJSON, sizesJSON, soldOutJSON, colorsJSON, stock != null ? parseInt(stock) : existing.stock, sort_order != null ? parseInt(sort_order) : existing.sort_order, is_sold_out != null ? (is_sold_out ? 1 : 0) : existing.is_sold_out, is_disabled != null ? (is_disabled ? 1 : 0) : existing.is_disabled, req.params.id]
     );
     const [updated] = await query('SELECT * FROM products WHERE id = ?', [req.params.id]);
     logger.info(`Product updated: ${updated.name}`);
