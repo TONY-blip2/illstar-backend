@@ -4,8 +4,20 @@ const nodemailer = require('nodemailer');
 const { query }  = require('../config/database');
 const logger     = require('./logger');
 
-// ─── Transporter ─────────────────────────────────────────────────────────────
-const transporter = nodemailer.createTransport({
+// ─── Settings (all come from environment variables on Render) ────────────────
+const RESEND_API_KEY = process.env.RESEND_API_KEY || '';
+const FROM      = process.env.EMAIL_FROM || 'ILLSTAR Studios <noreply@illstar.com>';
+const REPLY_TO  = process.env.EMAIL_REPLY_TO || '';
+// Where the links inside emails point (your website). APP_URL wins, otherwise
+// FRONTEND_URL. A trailing slash is removed so links never contain "//".
+const APP_URL   = (process.env.APP_URL || process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '');
+
+// ─── How emails are delivered ────────────────────────────────────────────────
+// Render's free plan blocks the ports normal mail servers use (25/465/587),
+// so Gmail/SMTP can never work there. When RESEND_API_KEY is set, emails go
+// out through Resend's web API instead (an ordinary HTTPS request, which
+// works everywhere). The old SMTP route stays as a fallback for local use.
+const smtp = RESEND_API_KEY ? null : nodemailer.createTransport({
   host:   process.env.EMAIL_HOST   || 'smtp.gmail.com',
   port:   parseInt(process.env.EMAIL_PORT || '587'),
   secure: process.env.EMAIL_SECURE === 'true',
@@ -15,8 +27,53 @@ const transporter = nodemailer.createTransport({
   },
 });
 
-const FROM    = process.env.EMAIL_FROM || 'ILLSTAR Studios <noreply@illstar.com>';
-const APP_URL = process.env.FRONTEND_URL || 'http://localhost:3000';
+// Resend allows about 2 requests a second. Sends are queued with a short gap
+// so a burst (e.g. the "we're live" email to everyone who signed up) never
+// trips that limit.
+let pacing = Promise.resolve();
+function paced(task) {
+  const run = pacing.then(task);
+  pacing = run.catch(() => {}).then(() => new Promise(r => setTimeout(r, 600)));
+  return run;
+}
+
+async function sendViaResend({ to, subject, html }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${RESEND_API_KEY}`,
+        'Content-Type':  'application/json',
+        'User-Agent':    'illstar-backend/1.0',
+      },
+      body: JSON.stringify({
+        from: FROM,
+        to: [to],
+        subject,
+        html,
+        ...(REPLY_TO ? { reply_to: REPLY_TO } : {}),
+      }),
+      signal: controller.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || data.error || `Resend responded with status ${res.status}`);
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ─── Small helpers ───────────────────────────────────────────────────────────
+// Customer-typed text (names, addresses, product names) goes into the email
+// HTML, so it is escaped first.
+function esc(v) {
+  return String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+// Orders are stored in kwacha, so every amount in an email is shown in kwacha.
+const money = n => 'K' + (parseFloat(n) || 0).toFixed(2);
+const titleCase = s => String(s || '').replace(/\b\w/g, c => c.toUpperCase());
 
 // ─── Shared branded wrapper ───────────────────────────────────────────────────
 function branded(title, body) {
@@ -25,7 +82,7 @@ function branded(title, body) {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${title}</title>
+  <title>${esc(title)}</title>
   <style>
     body { margin:0; padding:0; background:#0f0f0f; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; color:#f0f0f0; }
     .wrap { max-width:580px; margin:40px auto; background:#151515; border-radius:16px; overflow:hidden; }
@@ -60,7 +117,7 @@ function branded(title, body) {
     </div>
     <div class="footer">
       © ${new Date().getFullYear()} ILLSTAR STUDIOS · Lusaka, Zambia<br>
-      <a href="${APP_URL}" style="color:#555;">illstar.com</a>
+      <a href="${esc(APP_URL)}" style="color:#555;">Visit the store</a>
     </div>
   </div>
 </body>
@@ -69,10 +126,18 @@ function branded(title, body) {
 
 // ─── Internal send + audit log ────────────────────────────────────────────────
 async function send({ to, subject, html, type }) {
+  if (!to) {
+    logger.warn(`📧  Email skipped [${type}] — no recipient address`);
+    return;
+  }
   let status = 'sent';
   let errMsg = null;
   try {
-    await transporter.sendMail({ from: FROM, to, subject, html });
+    if (RESEND_API_KEY) {
+      await paced(() => sendViaResend({ to, subject, html }));
+    } else {
+      await smtp.sendMail({ from: FROM, to, subject, html, ...(REPLY_TO ? { replyTo: REPLY_TO } : {}) });
+    }
     logger.info(`📧  Email sent [${type}] → ${to}`);
   } catch (err) {
     status = 'failed';
@@ -89,64 +154,75 @@ async function send({ to, subject, html, type }) {
 // ─── PUBLIC API ───────────────────────────────────────────────────────────────
 
 /**
- * Sends email-verification link.
+ * Welcome email with a link that confirms the customer's email address.
+ * The link opens the website, which confirms it automatically.
  */
 async function sendVerification(user, token) {
-  const link = `${APP_URL}/verify-email?token=${token}`;
+  const link = `${APP_URL}/?verify_token=${encodeURIComponent(token)}`;
   await send({
     to: user.email,
-    subject: 'Verify your ILLSTAR account',
+    subject: 'Welcome to ILLSTAR — confirm your email',
     type: 'verify',
-    html: branded('Verify your account', `
-      <h2>Welcome to ILLSTAR, ${user.first_name}!</h2>
-      <p>Thanks for signing up. Click the button below to verify your email address and activate your account.</p>
-      <a class="btn" href="${link}">Verify Email</a>
+    html: branded('Confirm your email', `
+      <h2>Welcome to ILLSTAR, ${esc(user.first_name)}!</h2>
+      <p>Thanks for creating an account. Tap the button below to confirm your email address.</p>
+      <a class="btn" href="${link}">Confirm Email</a>
       <hr class="divider">
-      <p class="small">This link expires in 24 hours. If you didn't create an account, you can safely ignore this email.</p>
-      <p class="small">Or copy this URL: ${link}</p>
+      <p class="small">If you didn't create an account, you can safely ignore this email.</p>
+      <p class="small">Or copy this link into your browser: ${link}</p>
     `),
   });
 }
 
 /**
- * Sends password-reset link.
+ * Password-reset link. It opens the website on a "set a new password" screen.
  */
 async function sendPasswordReset(user, token) {
-  const link = `${APP_URL}/reset-password?token=${token}`;
+  const link = `${APP_URL}/?reset_token=${encodeURIComponent(token)}`;
   await send({
     to: user.email,
     subject: 'Reset your ILLSTAR password',
     type: 'reset',
     html: branded('Password Reset', `
       <h2>Reset your password</h2>
-      <p>Hi ${user.first_name}, we received a request to reset your password.</p>
+      <p>Hi ${esc(user.first_name)}, we received a request to reset your password.</p>
       <a class="btn" href="${link}">Reset Password</a>
       <hr class="divider">
       <p class="small">This link expires in 1 hour. If you didn't request a reset, ignore this email — your password won't change.</p>
+      <p class="small">Or copy this link into your browser: ${link}</p>
     `),
   });
 }
 
 /**
- * Sends order-confirmation email with itemised receipt.
+ * Sent the moment an order is placed. (The order is not "confirmed" yet —
+ * that happens when you approve it in the admin dashboard, which sends the
+ * separate "Order Confirmed" email below.)
  */
 async function sendOrderConfirmation(order, items, user) {
-  const itemRows = items.map(i => `
+  const itemRows = (items || []).map(i => {
+    const name  = i.product_name || i.name || 'Item';
+    const qty   = parseInt(i.qty) || 1;
+    const total = i.line_total != null ? i.line_total : (parseFloat(i.price) || 0) * qty;
+    return `
     <tr>
-      <td>${i.product_name}</td>
-      <td>${i.size} / ${i.color}</td>
-      <td style="text-align:center">${i.qty}</td>
-      <td style="text-align:right">${order.currency_symbol}${parseFloat(i.line_total).toFixed(2)}</td>
-    </tr>`).join('');
+      <td>${esc(name)}</td>
+      <td>${esc(i.size)} / ${esc(i.color)}</td>
+      <td style="text-align:center">${qty}</td>
+      <td style="text-align:right">${money(total)}</td>
+    </tr>`;
+  }).join('');
+
+  const address = [order.ship_address, titleCase(order.ship_province), order.ship_country].filter(Boolean).join(', ');
 
   await send({
     to: order.ship_email || user?.email,
-    subject: `ILLSTAR Order Confirmation — #${order.ref}`,
+    subject: `ILLSTAR — we've received your order #${order.ref}`,
     type: 'order_confirm',
-    html: branded('Order Confirmed', `
-      <h2>Your order is confirmed! 🎉</h2>
-      <p>Hi ${order.ship_first_name || 'there'}, thank you for shopping with ILLSTAR STUDIOS.</p>
-      <p>We'll send your tracking info once your order has been dispatched.</p>
+    html: branded('Order Received', `
+      <h2>We've received your order 🎉</h2>
+      <p>Hi ${esc(order.ship_first_name || 'there')}, thank you for shopping with ILLSTAR STUDIOS.</p>
+      <p>We'll confirm your order as soon as your payment is verified, and email you again when it ships.</p>
       <table class="items">
         <thead>
           <tr>
@@ -158,12 +234,12 @@ async function sendOrderConfirmation(order, items, user) {
         <tbody>${itemRows}</tbody>
       </table>
       <table class="items">
-        <tr class="total-row"><td>Subtotal</td><td style="text-align:right">${order.currency_symbol}${parseFloat(order.subtotal).toFixed(2)}</td></tr>
-        <tr class="total-row"><td>Shipping</td><td style="text-align:right">${order.is_pickup ? 'FREE (Pickup)' : order.currency_symbol + parseFloat(order.shipping_cost).toFixed(2)}</td></tr>
-        <tr class="total-row grand"><td>Total</td><td style="text-align:right">${order.currency_symbol}${parseFloat(order.grand_total).toFixed(2)} ${order.currency}</td></tr>
+        <tr class="total-row"><td>Subtotal</td><td style="text-align:right">${money(order.subtotal)}</td></tr>
+        <tr class="total-row"><td>Shipping</td><td style="text-align:right">${order.is_pickup ? 'FREE (Pickup)' : money(order.shipping_cost)}</td></tr>
+        <tr class="total-row grand"><td>Total</td><td style="text-align:right">${money(order.grand_total)} ZMW</td></tr>
       </table>
-      <p><strong>Order Ref:</strong> #${order.ref}</p>
-      <p><strong>Delivery Address:</strong> ${[order.ship_address, order.ship_province, order.ship_country].filter(Boolean).join(', ')}</p>
+      <p><strong>Order Ref:</strong> #${esc(order.ref)}</p>
+      <p><strong>Delivery Address:</strong> ${esc(address) || 'Pickup'}</p>
       <hr class="divider">
       <p class="small">Questions? WhatsApp us: +260 971 467 772 or DM <a href="https://www.instagram.com/illstarstudios" style="color:#888;">@illstarstudios</a></p>
     `),
@@ -171,7 +247,7 @@ async function sendOrderConfirmation(order, items, user) {
 }
 
 /**
- * Sends order-status-update email (shipped, delivered, cancelled, etc.).
+ * Order-status update (confirmed, shipped, delivered, cancelled, refunded).
  */
 async function sendOrderStatusUpdate(order, newStatus) {
   const statusMessages = {
@@ -188,10 +264,10 @@ async function sendOrderStatusUpdate(order, newStatus) {
     subject: `${msg.emoji} ILLSTAR Order #${order.ref} — ${msg.title}`,
     type: 'order_status',
     html: branded(msg.title, `
-      <h2>${msg.emoji} ${msg.title}</h2>
-      <p>Hi ${order.ship_first_name || 'there'},</p>
-      <p>${msg.body}</p>
-      <p><strong>Order Ref:</strong> #${order.ref}</p>
+      <h2>${msg.emoji} ${esc(msg.title)}</h2>
+      <p>Hi ${esc(order.ship_first_name || 'there')},</p>
+      <p>${esc(msg.body)}</p>
+      <p><strong>Order Ref:</strong> #${esc(order.ref)}</p>
       <hr class="divider">
       <p class="small">Questions? WhatsApp: +260 971 467 772 or DM @illstarstudios</p>
     `),
@@ -199,8 +275,7 @@ async function sendOrderStatusUpdate(order, newStatus) {
 }
 
 /**
- * Sends the "we're live" announcement to a subscriber once the drop
- * countdown reaches zero and the store automatically opens.
+ * The "we're live" announcement, sent to everyone who signed up for the drop.
  */
 async function sendSiteLiveEmail(email) {
   await send({
@@ -210,7 +285,7 @@ async function sendSiteLiveEmail(email) {
     html: branded("We're Live!", `
       <h2>🚀 THE WEBSITE IS LIVE NOW</h2>
       <p>The wait is over — ILLSTAR is officially open. Shop the drop before it's gone.</p>
-      <a class="btn" href="${APP_URL}">Shop Now</a>
+      <a class="btn" href="${esc(APP_URL)}">Shop Now</a>
       <hr class="divider">
       <p class="small">You're receiving this because you signed up for drop notifications.</p>
     `),
